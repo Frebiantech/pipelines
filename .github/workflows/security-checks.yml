@@ -1,0 +1,150 @@
+# The security checks, shared by every service (platform-lab spec docs/specs/security-checks.md).
+# A service's pipeline calls this with a few lines, pinned to an exact commit of this repo:
+#
+#   security-checks:
+#     uses: Frebiantech/pipelines/.github/workflows/security-checks.yml@<full commit SHA>
+#     with:
+#       leaked-secrets: block      # off | warn | block
+#
+# Each check is off, warn or block. On block, a find stops the release. On warn, the release goes
+# on with a warning. A check that couldn't run is never shown as passed: on block it stops the
+# release, on warn it goes on with a warning that it didn't run.
+#
+# Every result is kept as a file (artifact "security-results") for Backstage to show.
+name: Security checks
+
+on:
+  workflow_call:
+    inputs:
+      leaked-secrets:
+        description: "Leaked secrets check: off, warn or block"
+        type: string
+        default: block
+    outputs:
+      leaked-secrets:
+        description: "passed, found, didnt-run or off"
+        value: ${{ jobs.leaked-secrets.outputs.status }}
+
+permissions:
+  contents: read
+
+jobs:
+  leaked-secrets:
+    name: Leaked secrets
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.scan.outputs.status }}
+    steps:
+      # The whole history: a secret pushed once and deleted later is still leaked.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # gitleaks (free, MIT), an exact version with its checksum checked.
+      - name: Install gitleaks
+        id: install
+        if: inputs.leaked-secrets != 'off'
+        continue-on-error: true
+        run: |
+          curl -sSLO https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks_8.30.1_linux_x64.tar.gz" | sha256sum -c -
+          tar xzf gitleaks_8.30.1_linux_x64.tar.gz gitleaks
+          sudo mv gitleaks /usr/local/bin/
+          rm gitleaks_8.30.1_linux_x64.tar.gz
+
+      - name: Look for leaked secrets
+        id: scan
+        env:
+          MODE: ${{ inputs.leaked-secrets }}
+          INSTALLED: ${{ steps.install.outcome }}
+        run: |
+          case "$MODE" in off|warn|block) ;; *)
+            echo "::error::The leaked-secrets setting is \"$MODE\"; it must be off, warn or block."
+            exit 1 ;;
+          esac
+          mkdir -p security-results
+          RESULTS=security-results/leaked-secrets.json
+          REPORT="$RUNNER_TEMP/gitleaks.json"
+          [ -n "${RUNNER_TEMP:-}" ] || REPORT="$PWD/gitleaks.json"
+
+          finish() { # status, blocked
+            python3 - "$MODE" "$1" "$2" "$REPORT" "$RESULTS" <<'PY'
+          import json, os, sys
+          mode, status, blocked, report, results = sys.argv[1:]
+          findings = []
+          if status == "found":
+              # Where it is and what kind; never the secret itself.
+              findings = [{"rule": f["RuleID"], "file": f["File"], "line": f["StartLine"],
+                           "commit": f["Commit"][:7]} for f in json.load(open(report))]
+          json.dump({"check": "leaked-secrets", "mode": mode, "status": status,
+                     "blocked": blocked == "true", "findings": findings}, open(results, "w"), indent=2)
+          PY
+            echo "status=$1" >> "$GITHUB_OUTPUT"
+          }
+          summary() { printf '### Leaked secrets (%s): %s\n\n' "$MODE" "$1" >> "$GITHUB_STEP_SUMMARY"; }
+
+          if [ "$MODE" = off ]; then
+            finish off false; summary "off, not checked"
+            echo "Leaked secrets check is off."
+            exit 0
+          fi
+
+          RC=0
+          if [ "$INSTALLED" = success ]; then
+            gitleaks git . --no-banner --redact --exit-code 2 \
+              --report-format json --report-path "$REPORT" || RC=$?
+          else
+            RC=127
+          fi
+
+          if [ "$RC" = 0 ]; then
+            finish passed false; summary "passed, nothing found"
+            echo "No leaked secrets found."
+            exit 0
+          fi
+
+          if [ "$RC" != 2 ]; then
+            if [ "$MODE" = block ]; then
+              finish didnt-run true; summary "**blocked**: the check couldn't run"
+              echo "::error::The leaked-secrets check couldn't run, so this release is stopped (it's set to block). Re-run the pipeline once the scanner is back."
+              exit 1
+            fi
+            finish didnt-run false; summary "didn't run (warn: release went on)"
+            echo "::warning::The leaked-secrets check couldn't run. The release goes on because it's set to warn."
+            exit 0
+          fi
+
+          if [ "$MODE" = block ]; then
+            finish found true; LEVEL=error
+          else
+            finish found false; LEVEL=warning
+          fi
+          if [ "$MODE" = block ]; then
+            summary "**blocked**: possible leaked secret found"
+          else
+            summary "found (warn: release went on)"
+          fi
+          # One line per find in the log (and on the file in GitHub), and a table in the run's summary.
+          python3 - "$RESULTS" "$LEVEL" <<'PY'
+          import json, os, sys
+          r, level = json.load(open(sys.argv[1])), sys.argv[2]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("| What | Where | Commit |\n|---|---|---|\n")
+              for f in r["findings"]:
+                  print(f"::{level} file={f['file']},line={f['line']}::Possible leaked secret ({f['rule']}) in {f['file']} line {f['line']}, commit {f['commit']}")
+                  s.write(f"| {f['rule']} | {f['file']}:{f['line']} | {f['commit']} |\n")
+              s.write("\n")
+          PY
+          if [ "$MODE" = block ]; then
+            echo "::error::Possible leaked secret found, so this release is stopped before dev. Remove it, and change the secret (it's in the history now). If it's a false alarm, add its fingerprint to .gitleaksignore."
+            exit 1
+          fi
+          echo "::warning::Possible leaked secret found. The release goes on because this check is set to warn."
+
+      - name: Keep the results for Backstage
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-results
+          path: security-results/
+          if-no-files-found: ignore
