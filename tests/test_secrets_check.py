@@ -109,7 +109,7 @@ def test_results_kept_for_backstage_even_when_blocked(workflow):
     steps = workflow["jobs"]["leaked-secrets"]["steps"]
     upload = next(s for s in steps if "upload-artifact" in s.get("uses", ""))
     assert upload["if"] == "always()"
-    assert upload["with"]["name"] == "security-results"
+    assert upload["with"]["name"] == "security-results-leaked-secrets"
 
 
 def test_scans_the_whole_history(workflow):
