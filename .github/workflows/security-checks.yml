@@ -57,6 +57,9 @@ jobs:
         env:
           MODE: ${{ inputs.leaked-secrets }}
           INSTALLED: ${{ steps.install.outcome }}
+          # On a pull request, only its own changes: a find points at what it adds. On main (the
+          # release), the whole history: the backstop.
+          CHANGES: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
         run: |
           case "$MODE" in off|warn|block) ;; *)
             echo "::error::The leaked-secrets setting is \"$MODE\"; it must be off, warn or block."
@@ -81,7 +84,8 @@ jobs:
           PY
             echo "status=$1" >> "$GITHUB_OUTPUT"
           }
-          summary() { printf '### Leaked secrets (%s): %s\n\n' "$MODE" "$1" >> "$GITHUB_STEP_SUMMARY"; }
+          if [ -n "${CHANGES:-}" ]; then SCOPE="this pull request's changes"; else SCOPE="whole history"; fi
+          summary() { printf '### Leaked secrets (%s, %s): %s\n\n' "$MODE" "$SCOPE" "$1" >> "$GITHUB_STEP_SUMMARY"; }
 
           if [ "$MODE" = off ]; then
             finish off false; summary "off, not checked"
@@ -92,6 +96,7 @@ jobs:
           RC=0
           if [ "$INSTALLED" = success ]; then
             gitleaks git . --no-banner --redact --exit-code 2 \
+              ${CHANGES:+"--log-opts=$CHANGES"} \
               --report-format json --report-path "$REPORT" || RC=$?
           else
             RC=127

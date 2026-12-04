@@ -14,11 +14,13 @@ Three checks at build time, each **off**, **warn** or **block**. Built so far: *
 | Something found | **stops**, and says what and where | goes on, with a warning |
 | The check couldn't run | **stops**: "couldn't check" never counts as passed | goes on, with a warning that it didn't run |
 
+**Where it looks:** on a pull request, only that pull request's own changes, so a find points at what it adds and you hear about it before anything reaches main. On main (the release), the whole history, as the backstop. Call it from both.
+
 The results are saved with each run (artifact `security-results`) so Backstage can show them.
 
 ### Calling it
 
-Add a job to your pipeline, and make the release job wait for it:
+Add a job to your pull-request pipeline and to your release pipeline, and make the release job wait for it:
 
 ```yaml
 jobs:
