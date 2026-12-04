@@ -5,12 +5,14 @@
 #     uses: Frebiantech/pipelines/.github/workflows/security-checks.yml@<full commit SHA>
 #     with:
 #       leaked-secrets: block      # off | warn | block
+#       setup-files: warn          # off | warn | block
 #
 # Each check is off, warn or block. On block, a find stops the release. On warn, the release goes
 # on with a warning. A check that couldn't run is never shown as passed: on block it stops the
 # release, on warn it goes on with a warning that it didn't run.
 #
-# Every result is kept as a file (artifact "security-results") for Backstage to show.
+# Every result is kept as a file (artifacts "security-results-leaked-secrets" and
+# "security-results-setup-files") for Backstage to show.
 name: Security checks
 
 on:
@@ -20,10 +22,17 @@ on:
         description: "Leaked secrets check: off, warn or block"
         type: string
         default: block
+      setup-files:
+        description: "Risky setup files check: off, warn or block"
+        type: string
+        default: warn
     outputs:
       leaked-secrets:
         description: "passed, found, didnt-run or off"
         value: ${{ jobs.leaked-secrets.outputs.status }}
+      setup-files:
+        description: "passed, found, didnt-run or off"
+        value: ${{ jobs.setup-files.outputs.status }}
 
 permissions:
   contents: read
@@ -150,6 +159,196 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: security-results
+          name: security-results-leaked-secrets
+          path: security-results/
+          if-no-files-found: ignore
+
+  setup-files:
+    name: Risky setup files
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.scan.outputs.status }}
+    steps:
+      # Full history so a pull request can diff base..head to scan only its own changed files.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # Trivy (free, Apache-2.0), an exact version with its checksum checked.
+      - name: Install trivy
+        id: install
+        if: inputs.setup-files != 'off'
+        continue-on-error: true
+        run: |
+          curl -sSLO https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy_0.77.0_Linux-64bit.tar.gz" | sha256sum -c -
+          tar xzf trivy_0.77.0_Linux-64bit.tar.gz trivy
+          sudo mv trivy /usr/local/bin/
+          rm trivy_0.77.0_Linux-64bit.tar.gz
+
+      - name: Look for risky setup files
+        id: scan
+        env:
+          MODE: ${{ inputs.setup-files }}
+          INSTALLED: ${{ steps.install.outcome }}
+          # On a pull request, only the files it changed. On main (the release), all files.
+          CHANGES: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
+        run: |
+          case "$MODE" in off|warn|block) ;; *)
+            echo "::error::The setup-files setting is \"$MODE\"; it must be off, warn or block."
+            exit 1 ;;
+          esac
+          mkdir -p security-results
+          RESULTS=security-results/setup-files.json
+          REPORT="$RUNNER_TEMP/trivy.json"
+          [ -n "${RUNNER_TEMP:-}" ] || REPORT="$PWD/trivy.json"
+          rm -f "$REPORT"
+          STAGE=""
+          cleanup() { if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi; }
+          trap cleanup EXIT
+
+          finish() { # status, blocked
+            python3 - "$MODE" "$1" "$2" "$REPORT" "$RESULTS" <<'PY'
+          import json, sys
+          mode, status, blocked, report, results = sys.argv[1:]
+          findings = []
+          if status == "found":
+              data = json.load(open(report))
+              for res in data.get("Results") or []:
+                  target = res.get("Target", "")
+                  for m in res.get("Misconfigurations") or []:
+                      line = (m.get("CauseMetadata") or {}).get("StartLine") or 1
+                      findings.append({
+                          "rule": m["ID"],
+                          "severity": m["Severity"],
+                          "file": target,
+                          "line": line,
+                          "title": m["Title"],
+                      })
+          json.dump({"check": "setup-files", "mode": mode, "status": status,
+                     "blocked": blocked == "true", "findings": findings}, open(results, "w"), indent=2)
+          PY
+            echo "status=$1" >> "$GITHUB_OUTPUT"
+          }
+          if [ -n "${CHANGES:-}" ]; then SCOPE="this pull request's changes"; else SCOPE="all files"; fi
+          summary() { printf '### Risky setup files (%s, %s): %s\n\n' "$MODE" "$SCOPE" "$1" >> "$GITHUB_STEP_SUMMARY"; }
+
+          if [ "$MODE" = off ]; then
+            finish off false; summary "off, not checked"
+            echo "Risky setup files check is off."
+            exit 0
+          fi
+
+          RC=0
+          SCANNED=0
+          if [ "$INSTALLED" = success ]; then
+            TARGET="."
+            if [ -n "${CHANGES:-}" ]; then
+              STAGE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/setup-files-XXXXXX")"
+              STAGE_RC=0
+              python3 - "$CHANGES" "$STAGE" <<'PY' || STAGE_RC=$?
+          import os, shutil, subprocess, sys
+          changes, stage = sys.argv[1:]
+          p = subprocess.run(["git", "diff", "--name-only", "--diff-filter=ACMR", "-z", changes],
+                             capture_output=True)
+          if p.returncode != 0:
+              sys.stderr.write(p.stderr.decode(errors="replace"))
+              sys.exit(2)
+          files = [f.decode("utf-8", errors="surrogateescape") for f in p.stdout.split(b"\0") if f]
+          copied = 0
+          for rel in files:
+              if os.path.isfile(rel):
+                  dst = os.path.join(stage, rel)
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  shutil.copy2(rel, dst)
+                  copied += 1
+          if copied == 0:
+              sys.exit(3)
+          PY
+              if [ "$STAGE_RC" = 3 ]; then
+                TARGET=""
+              elif [ "$STAGE_RC" != 0 ]; then
+                RC=1
+                TARGET=""
+              else
+                TARGET="$STAGE"
+              fi
+            fi
+            if [ -n "$TARGET" ]; then
+              SCANNED=1
+              trivy config --quiet --skip-check-update --disable-telemetry --skip-version-check \
+                --skip-dirs node_modules --severity MEDIUM,HIGH,CRITICAL --exit-code 2 \
+                --format json --output "$REPORT" "$TARGET" || RC=$?
+            fi
+          else
+            RC=127
+          fi
+
+          if [ "$SCANNED" = 1 ] && { [ "$RC" = 0 ] || [ "$RC" = 2 ]; }; then
+            python3 - "$REPORT" "$RC" <<'PY' || RC=1
+          import json, sys
+          report, rc = sys.argv[1], sys.argv[2]
+          try:
+              data = json.load(open(report))
+              if not isinstance(data, dict):
+                  sys.exit(1)
+              if rc == "2":
+                  for res in data.get("Results") or []:
+                      for m in res.get("Misconfigurations") or []:
+                          _ = (m["ID"], m["Severity"], m["Title"])
+          except Exception:
+              sys.exit(1)
+          PY
+          fi
+
+          if [ "$RC" = 0 ]; then
+            finish passed false; summary "passed, nothing found"
+            echo "No risky setup files found."
+            exit 0
+          fi
+
+          if [ "$RC" != 2 ]; then
+            if [ "$MODE" = block ]; then
+              finish didnt-run true; summary "**blocked**: the check couldn't run"
+              echo "::error::The setup-files check couldn't run, so this release is stopped (it's set to block). Re-run the pipeline once the scanner is back."
+              exit 1
+            fi
+            finish didnt-run false; summary "didn't run (warn: release went on)"
+            echo "::warning::The setup-files check couldn't run. The release goes on because it's set to warn."
+            exit 0
+          fi
+
+          if [ "$MODE" = block ]; then
+            finish found true; LEVEL=error
+          else
+            finish found false; LEVEL=warning
+          fi
+          if [ "$MODE" = block ]; then
+            summary "**blocked**: risky setup file found"
+          else
+            summary "found (warn: release went on)"
+          fi
+          # One line per find in the log (and on the file in GitHub), and a table in the run's summary.
+          python3 - "$RESULTS" "$LEVEL" <<'PY'
+          import json, os, sys
+          r, level = json.load(open(sys.argv[1])), sys.argv[2]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("| Severity | Rule | Where | What |\n|---|---|---|---|\n")
+              for f in r["findings"]:
+                  print(f"::{level} file={f['file']},line={f['line']}::Risky setup file ({f['severity']} {f['rule']}): {f['title']} in {f['file']} line {f['line']}")
+                  s.write(f"| {f['severity']} | {f['rule']} | {f['file']}:{f['line']} | {f['title']} |\n")
+              s.write("\n")
+          PY
+          if [ "$MODE" = block ]; then
+            echo "::error::Risky setup file found, so this release is stopped before dev. Fix the setting, or if it's a false alarm, add the rule ID to .trivyignore."
+            exit 1
+          fi
+          echo "::warning::Risky setup file found. The release goes on because this check is set to warn."
+
+      - name: Keep the results for Backstage
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-results-setup-files
           path: security-results/
           if-no-files-found: ignore
