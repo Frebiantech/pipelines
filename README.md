@@ -3,3 +3,42 @@
 Shared pipeline steps for Frebiantech services and Dan's own projects. Each project calls them with a few lines, pinned to an exact commit, so a change is made once here and moved on deliberately.
 
 This repo is **public** because GitHub only lets a private shared pipeline be used by repos with the same owner. So it holds **steps only, never secrets**.
+
+## The security checks
+
+Three checks at build time, each **off**, **warn** or **block**. Built so far: **leaked secrets** (gitleaks 8.30.1). Vulnerable packages and images, and risky setup files, are next.
+
+| Result | On block | On warn |
+|---|---|---|
+| Nothing found | goes on | goes on |
+| Something found | **stops**, and says what and where | goes on, with a warning |
+| The check couldn't run | **stops**: "couldn't check" never counts as passed | goes on, with a warning that it didn't run |
+
+The results are saved with each run (artifact `security-results`) so Backstage can show them.
+
+### Calling it
+
+Add a job to your pipeline, and make the release job wait for it:
+
+```yaml
+jobs:
+  security-checks:
+    uses: Frebiantech/pipelines/.github/workflows/security-checks.yml@<full-commit-SHA>
+    with:
+      leaked-secrets: block
+
+  release:
+    needs: security-checks
+    # ...
+```
+
+It works from any repo that can see this public one, including projects outside the Frebiantech organisation.
+
+### The rules
+
+- **Steps only, never secrets.** This repo stores none and asks callers for none.
+- **If a later step needs a secret, pass it by name.** Never use `secrets: inherit`, which hands over every secret the caller has.
+- **Pin an exact commit**, never a label like `@main` or `@v1`. Labels can be moved to other code. Move to a newer commit on purpose.
+- **Any change here** needs a pull request with passing tests.
+
+A false alarm? Add the finding's fingerprint (shown in the gitleaks report) to a `.gitleaksignore` file in your repo.
