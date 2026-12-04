@@ -6,13 +6,15 @@
 #     with:
 #       leaked-secrets: block      # off | warn | block
 #       setup-files: warn          # off | warn | block
+#       vulnerable-packages: block # off | warn | block
 #
-# Each check is off, warn or block. On block, a find stops the release. On warn, the release goes
+# Each check is off, warn or block. On block, a find stops the release (for vulnerable-packages,
+# only HIGH/CRITICAL finds with a fixed version stop it; others warn). On warn, the release goes
 # on with a warning. A check that couldn't run is never shown as passed: on block it stops the
 # release, on warn it goes on with a warning that it didn't run.
 #
-# Every result is kept as a file (artifacts "security-results-leaked-secrets" and
-# "security-results-setup-files") for Backstage to show.
+# Every result is kept as a file (artifacts "security-results-leaked-secrets",
+# "security-results-setup-files" and "security-results-vulnerable-packages") for Backstage to show.
 name: Security checks
 
 on:
@@ -26,6 +28,10 @@ on:
         description: "Risky setup files check: off, warn or block"
         type: string
         default: warn
+      vulnerable-packages:
+        description: "Vulnerable packages check: off, warn or block"
+        type: string
+        default: block
     outputs:
       leaked-secrets:
         description: "passed, found, didnt-run or off"
@@ -33,6 +39,9 @@ on:
       setup-files:
         description: "passed, found, didnt-run or off"
         value: ${{ jobs.setup-files.outputs.status }}
+      vulnerable-packages:
+        description: "passed, found, didnt-run or off"
+        value: ${{ jobs.vulnerable-packages.outputs.status }}
 
 permissions:
   contents: read
@@ -350,5 +359,291 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: security-results-setup-files
+          path: security-results/
+          if-no-files-found: ignore
+
+  vulnerable-packages:
+    name: Vulnerable packages
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.scan.outputs.status }}
+    steps:
+      # Full history so a pull request can diff base..head to check if any dependency list changed.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # Trivy (free, Apache-2.0), an exact version with its checksum checked.
+      - name: Install trivy
+        id: install
+        if: inputs.vulnerable-packages != 'off'
+        continue-on-error: true
+        run: |
+          curl -sSLO https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy_0.77.0_Linux-64bit.tar.gz" | sha256sum -c -
+          tar xzf trivy_0.77.0_Linux-64bit.tar.gz trivy
+          sudo mv trivy /usr/local/bin/
+          rm trivy_0.77.0_Linux-64bit.tar.gz
+
+      - name: Look for vulnerable packages
+        id: scan
+        env:
+          MODE: ${{ inputs.vulnerable-packages }}
+          INSTALLED: ${{ steps.install.outcome }}
+          # On a pull request, only changed dependency lists. On main (the release), all files.
+          CHANGES: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
+        run: |
+          case "$MODE" in off|warn|block) ;; *)
+            echo "::error::The vulnerable-packages setting is \"$MODE\"; it must be off, warn or block."
+            exit 1 ;;
+          esac
+          mkdir -p security-results
+          RESULTS=security-results/vulnerable-packages.json
+          REPORT="$RUNNER_TEMP/trivy-packages.json"
+          [ -n "${RUNNER_TEMP:-}" ] || REPORT="$PWD/trivy-packages.json"
+          rm -f "$REPORT"
+          STAGE=""
+          cleanup() { if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi; }
+          trap cleanup EXIT
+
+          finish() { # status, blocked
+            python3 - "$MODE" "$1" "$2" "$RESULTS" <<'PY'
+          import json, sys
+          mode, status, blocked, results = sys.argv[1:]
+          json.dump({"check": "vulnerable-packages", "mode": mode, "status": status,
+                     "blocked": blocked == "true", "findings": []}, open(results, "w"), indent=2)
+          PY
+            echo "status=$1" >> "$GITHUB_OUTPUT"
+          }
+          if [ -n "${CHANGES:-}" ]; then SCOPE="this pull request's changes"; else SCOPE="all files"; fi
+          summary() { printf '### Vulnerable packages (%s, %s): %s\n\n' "$MODE" "$SCOPE" "$1" >> "$GITHUB_STEP_SUMMARY"; }
+
+          if [ "$MODE" = off ]; then
+            finish off false; summary "off, not checked"
+            echo "Vulnerable packages check is off."
+            exit 0
+          fi
+
+          RC=0
+          SCANNED=0
+          NO_DEP_CHANGES=0
+          if [ "$INSTALLED" = success ]; then
+            TARGET="."
+            if [ -n "${CHANGES:-}" ]; then
+              STAGE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/vulnerable-packages-XXXXXX")"
+              STAGE_RC=0
+              python3 - "$CHANGES" "$STAGE" <<'PY' || STAGE_RC=$?
+          import os, shutil, subprocess, sys
+          changes, stage = sys.argv[1:]
+          EXACT_NAMES = {
+              "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json", "bun.lock",
+              "Pipfile.lock", "poetry.lock", "uv.lock", "pdm.lock", "pyproject.toml",
+              "go.mod", "go.sum",
+              "Cargo.lock",
+              "Gemfile.lock",
+              "pom.xml", "gradle.lockfile", "build.gradle.lockfile", "sbt.lock",
+              "composer.lock",
+              "packages.lock.json",
+              "pubspec.lock",
+              "mix.lock",
+              "Package.resolved",
+              "conan.lock",
+          }
+          def is_dep_file(rel):
+              name = os.path.basename(rel)
+              if name in EXACT_NAMES:
+                  return True
+              if name.endswith(".txt") and (
+                  name.startswith("requirements")
+                  or name.endswith("-requirements.txt")
+                  or name.endswith("_requirements.txt")
+              ):
+                  return True
+              if name.endswith(".deps.json"):
+                  return True
+              return False
+
+          p = subprocess.run(["git", "diff", "--name-only", "--diff-filter=ACMR", "-z", changes],
+                             capture_output=True)
+          if p.returncode != 0:
+              sys.stderr.write(p.stderr.decode(errors="replace"))
+              sys.exit(2)
+          files = [f.decode("utf-8", errors="surrogateescape") for f in p.stdout.split(b"\0") if f]
+          to_copy = set()
+          for rel in files:
+              if os.path.isfile(rel) and is_dep_file(rel):
+                  to_copy.add(rel)
+                  # Trivy reads Go dependencies from go.mod; include sibling go.mod when go.sum changes.
+                  if os.path.basename(rel) == "go.sum":
+                      sibling = os.path.join(os.path.dirname(rel), "go.mod") if os.path.dirname(rel) else "go.mod"
+                      if os.path.isfile(sibling):
+                          to_copy.add(sibling)
+          for rel in sorted(to_copy):
+              dst = os.path.join(stage, rel)
+              os.makedirs(os.path.dirname(dst), exist_ok=True)
+              shutil.copy2(rel, dst)
+          if not to_copy:
+              sys.exit(3)
+          PY
+              if [ "$STAGE_RC" = 3 ]; then
+                TARGET=""
+                NO_DEP_CHANGES=1
+              elif [ "$STAGE_RC" != 0 ]; then
+                RC=1
+                TARGET=""
+              else
+                TARGET="$STAGE"
+              fi
+            fi
+            if [ -n "$TARGET" ]; then
+              SCANNED=1
+              # Only MEDIUM, HIGH, CRITICAL (drops LOW/UNKNOWN noise). Vulnerability DB downloads
+              # at scan time from ghcr.io/aquasecurity/trivy-db:2; download failure exits non-zero.
+              trivy fs --scanners vuln --quiet --skip-check-update --disable-telemetry --skip-version-check \
+                --skip-dirs node_modules --skip-dirs .venv \
+                --severity MEDIUM,HIGH,CRITICAL --exit-code 2 \
+                --format json --output "$REPORT" "$TARGET" || RC=$?
+            fi
+          else
+            RC=127
+          fi
+
+          if [ "$SCANNED" = 1 ] && { [ "$RC" = 0 ] || [ "$RC" = 2 ]; }; then
+            python3 - "$REPORT" "$RC" <<'PY' || RC=1
+          import json, sys
+          report, rc = sys.argv[1], sys.argv[2]
+          try:
+              data = json.load(open(report))
+              if not isinstance(data, dict):
+                  sys.exit(1)
+              if rc == "2":
+                  count = 0
+                  for res in data.get("Results") or []:
+                      for v in res.get("Vulnerabilities") or []:
+                          for key in ("VulnerabilityID", "PkgName", "InstalledVersion", "Severity"):
+                              if not isinstance(v.get(key), str) or not v[key].strip():
+                                  sys.exit(1)
+                          count += 1
+                  if count == 0:
+                      sys.exit(1)
+          except Exception:
+              sys.exit(1)
+          PY
+          fi
+
+          if [ "$RC" = 0 ]; then
+            finish passed false
+            if [ "$NO_DEP_CHANGES" = 1 ]; then
+              summary "passed, no dependency lists changed"
+              echo "No dependency lists changed in this pull request."
+            else
+              summary "passed, nothing found"
+              echo "No vulnerable packages found."
+            fi
+            exit 0
+          fi
+
+          if [ "$RC" != 2 ]; then
+            if [ "$MODE" = block ]; then
+              finish didnt-run true; summary "**blocked**: the check couldn't run"
+              echo "::error::The vulnerable-packages check couldn't run, so this release is stopped (it's set to block). Re-run the pipeline once the scanner and vulnerability database are back."
+              exit 1
+            fi
+            finish didnt-run false; summary "didn't run (warn: release went on)"
+            echo "::warning::The vulnerable-packages check couldn't run. The release goes on because it's set to warn."
+            exit 0
+          fi
+
+          # Findings present: parse, classify block vs warn, write results and summary.
+          BLOCKED=0
+          python3 - "$MODE" "$SCOPE" "$REPORT" "$RESULTS" <<'PY' || BLOCKED=$?
+          import json, os, sys
+          mode, scope, report, results = sys.argv[1:]
+          data = json.load(open(report))
+
+          def normalize_fixed(val):
+              s = (val or "").strip()
+              # Legacy NSWG advisories use "<0.0.0" as a sentinel for no fix available.
+              if not s or s == "<0.0.0":
+                  return None
+              return s
+
+          findings = []
+          for res in data.get("Results") or []:
+              target = res.get("Target", "")
+              for v in res.get("Vulnerabilities") or []:
+                  findings.append({
+                      "id": v["VulnerabilityID"],
+                      "package": v["PkgName"],
+                      "installed": v["InstalledVersion"],
+                      "fixed": normalize_fixed(v.get("FixedVersion")),
+                      "severity": v["Severity"],
+                      "file": target,
+                      "title": (v.get("Title") or v.get("Description") or v["VulnerabilityID"]).strip(),
+                  })
+
+          def is_blocking(f):
+              return mode == "block" and f["severity"] in ("HIGH", "CRITICAL") and f["fixed"] is not None
+
+          blocked = any(is_blocking(f) for f in findings)
+          json.dump(
+              {
+                  "check": "vulnerable-packages",
+                  "mode": mode,
+                  "status": "found",
+                  "blocked": blocked,
+                  "findings": findings,
+              },
+              open(results, "w"),
+              indent=2,
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write("status=found\n")
+
+          if blocked:
+              heading = "**blocked**: serious vulnerable package with a fix found"
+          elif mode == "block":
+              heading = "found (no fixable serious vulnerabilities: release went on)"
+          else:
+              heading = "found (warn: release went on)"
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(f"### Vulnerable packages ({mode}, {scope}): {heading}\n\n")
+              s.write("| Action | Severity | Package | Installed | Fixed | ID | File |\n")
+              s.write("|---|---|---|---|---|---|---|\n")
+              for f in findings:
+                  blocking = is_blocking(f)
+                  action = "block" if blocking else "warn"
+                  level = "error" if blocking else "warning"
+                  fix_label = f["fixed"] if f["fixed"] is not None else "none"
+                  fix_msg = f"fix {f['fixed']}" if f["fixed"] is not None else "no fix available"
+                  print(
+                      f"::{level} file={f['file']}::Vulnerable package ({f['severity']} {f['id']}): "
+                      f"{f['package']} {f['installed']} ({fix_msg}) in {f['file']} — {f['title']}"
+                  )
+                  s.write(
+                      f"| {action} | {f['severity']} | {f['package']} | {f['installed']} | "
+                      f"{fix_label} | {f['id']} | {f['file']} |\n"
+                  )
+              s.write("\n")
+
+          sys.exit(2 if blocked else 0)
+          PY
+
+          if [ "$BLOCKED" = 2 ]; then
+            echo "::error::Serious vulnerable package with a fix found, so this release is stopped before dev. Update the package, or if it's a false alarm, add the vulnerability ID to .trivyignore."
+            exit 1
+          fi
+          if [ "$MODE" = block ]; then
+            echo "::warning::Vulnerable packages found, but none are serious with a fix available. The release goes on with a warning."
+          else
+            echo "::warning::Vulnerable packages found. The release goes on because this check is set to warn."
+          fi
+
+      - name: Keep the results for Backstage
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-results-vulnerable-packages
           path: security-results/
           if-no-files-found: ignore
