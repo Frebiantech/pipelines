@@ -18,20 +18,21 @@ def scan_script(workflow):
     return next(s for s in steps if s.get("id") == "scan")
 
 
-def run(workflow, tmp_path, mode, gitleaks_exit=0, findings=None, installed="success"):
+def run(workflow, tmp_path, mode, gitleaks_exit=0, findings=None, installed="success", changes=""):
     step = scan_script(workflow)
     fake = tmp_path / "bin" / "gitleaks"
     fake.parent.mkdir(exist_ok=True)
     report = json.dumps(findings or [])
     # Writes the report wherever --report-path says, then exits like gitleaks would.
     fake.write_text(f"""#!/bin/sh
+printf '%s\\n' "$@" > args
 while [ $# -gt 0 ]; do [ "$1" = --report-path ] && printf '%s' '{report}' > "$2"; shift; done
 exit {gitleaks_exit}
 """)
     fake.chmod(0o755)
     out, summary = tmp_path / "out", tmp_path / "summary"
     env = {**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}", "MODE": mode,
-           "INSTALLED": installed, "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)}
+           "INSTALLED": installed, "CHANGES": changes, "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)}
     p = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp_path, env=env,
                        capture_output=True, text=True)
     results = json.loads((tmp_path / "security-results" / "leaked-secrets.json").read_text())
@@ -116,3 +117,20 @@ def test_scans_the_whole_history(workflow):
     checkout = next(s for s in steps if "actions/checkout" in s.get("uses", ""))
     assert checkout["with"]["fetch-depth"] == 0
     assert "gitleaks git" in scan_script(workflow)["run"]
+
+
+def test_on_a_pull_request_only_its_own_changes_are_scanned(workflow, tmp_path):
+    # So a find points at what this pull request adds, and an old secret already in the
+    # history doesn't fail every pull request (the release still checks the whole history).
+    env = scan_script(workflow)["env"]
+    assert env["CHANGES"] == ("${{ github.event_name == 'pull_request' && format('{0}..{1}', "
+                              "github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}")
+    p, r, out, summary = run(workflow, tmp_path, "block", changes="aaa..bbb")
+    assert "--log-opts=aaa..bbb" in (tmp_path / "args").read_text().splitlines()
+    assert "this pull request's changes" in summary
+
+
+def test_on_main_the_whole_history_is_scanned(workflow, tmp_path):
+    p, r, out, summary = run(workflow, tmp_path, "block")
+    assert not any(a.startswith("--log-opts") for a in (tmp_path / "args").read_text().splitlines())
+    assert "whole history" in summary
