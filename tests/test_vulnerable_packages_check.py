@@ -542,3 +542,16 @@ def test_on_main_all_files_are_scanned(workflow, tmp_path):
     assert "--skip-version-check" in args
     assert "--severity" in args and "MEDIUM,HIGH,CRITICAL" in args
     assert "all files" in summary
+
+
+@pytest.mark.parametrize("mode,code", [("block", 1), ("warn", 0)])
+def test_a_crash_while_sorting_the_finds_never_counts_as_passed(workflow, tmp_path, mode, code):
+    # A report that passes the first read but breaks the step that sorts finds (a Title that
+    # isn't text): on block the release stops, and it's never shown as passed.
+    report = {"Results": [{"Target": "package-lock.json", "Vulnerabilities": [{
+        "VulnerabilityID": "CVE-9", "PkgName": "lodash", "InstalledVersion": "4.17.15",
+        "Severity": "HIGH", "FixedVersion": "4.17.21", "Title": 123}]}]}
+    p = run(workflow, tmp_path, mode, trivy_exit=2, report_data=report)[0]
+    assert p.returncode == code
+    assert "couldn't" in p.stdout
+    assert "status=passed" not in (tmp_path / "out").read_text()

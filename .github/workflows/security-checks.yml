@@ -630,6 +630,18 @@ jobs:
           sys.exit(2 if blocked else 0)
           PY
 
+          # If sorting the finds broke, the check didn't run: never passed, and on block it stops.
+          if [ "$BLOCKED" != 0 ] && [ "$BLOCKED" != 2 ]; then
+            if [ "$MODE" = block ]; then
+              finish didnt-run true; summary "**blocked**: the check couldn't run"
+              echo "::error::The vulnerable-packages check couldn't read the scanner's report, so this release is stopped (it's set to block). Re-run the pipeline; if it keeps happening, tell the platform team."
+              exit 1
+            fi
+            finish didnt-run false; summary "didn't run (warn: release went on)"
+            echo "::warning::The vulnerable-packages check couldn't read the scanner's report. The release goes on because it's set to warn."
+            exit 0
+          fi
+
           if [ "$BLOCKED" = 2 ]; then
             echo "::error::Serious vulnerable package with a fix found, so this release is stopped before dev. Update the package, or if it's a false alarm, add the vulnerability ID to .trivyignore."
             exit 1
