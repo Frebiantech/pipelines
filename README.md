@@ -40,6 +40,39 @@ jobs:
 
 It works from any repo that can see this public one, including projects outside the Frebiantech organisation.
 
+### The image check
+
+`image-check.yml` checks a service's container image for packages with known vulnerabilities (Trivy 0.77.0). It runs after the image is built and before it reaches dev, and it shares the **vulnerable packages and images** setting (default **block**).
+
+| Find | On block | On warn |
+|---|---|---|
+| Serious (HIGH or CRITICAL) **and a fix exists** | **stops** | goes on, with a warning |
+| Serious with no fix yet, or MEDIUM | goes on, with a warning | goes on, with a warning |
+| The check couldn't run (scanner, its database, or the image missing) | **stops** | goes on, with a warning |
+
+LOW finds aren't reported. The vulnerability database is downloaded fresh on every run from Trivy's public store (no account needed); if it can't be fetched, the check didn't run.
+
+An image built from the service's own code is passed in as an artifact of the same run (`docker save` to `image.tar`), so this pipeline never signs in to an image store and gets no tokens. A named image the service doesn't build (say, `nginx:1.30-alpine`) is checked straight from its public store.
+
+```yaml
+jobs:
+  build:
+    # ... build the image, then: docker save "$IMAGE" -o image.tar, and upload it as the artifact "image"
+
+  image-check:
+    needs: build
+    uses: Frebiantech/pipelines/.github/workflows/image-check.yml@<full-commit-SHA>
+    with:
+      vulnerable-packages: block
+      image-artifact: image           # or  image: nginx:1.30-alpine
+      platform: linux/arm64           # for a named image: the chip type you run on
+
+  release:
+    needs: [security-checks, image-check]
+```
+
+The usual fix for an Alpine-based image is one line in its Dockerfile, `RUN apk upgrade --no-cache`: on the lab's real images it cleared every serious find. Results are kept as the artifact `security-results-vulnerable-image`.
+
 ### The rules
 
 - **Steps only, never secrets.** This repo stores none and asks callers for none.

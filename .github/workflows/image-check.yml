@@ -1,0 +1,212 @@
+# The vulnerable image check, shared by every service (platform-lab spec docs/specs/security-checks.md).
+# It runs after a service's image is built and before it reaches dev. It shares the setting of the
+# "vulnerable packages and images" check:
+#
+#   image-check:
+#     needs: build
+#     uses: Frebiantech/pipelines/.github/workflows/image-check.yml@<full commit SHA>
+#     with:
+#       vulnerable-packages: block       # off | warn | block
+#       image-artifact: image            # an artifact of this run holding image.tar (docker save)
+#       # or, for an image the service doesn't build:  image: hashicorp/http-echo:1.0.0
+#       platform: linux/arm64            # the cluster's chip type, for a named image
+#
+# Serious means HIGH or CRITICAL. On block, a serious find that has a fixed version stops the
+# release; every other find is a warning (nothing the team could do yet). On warn, all are
+# warnings. A check that couldn't run is never shown as passed.
+#
+# A built image comes as an artifact of the caller's own run, so this pipeline never signs in to
+# an image store and is given no secrets or tokens.
+name: Image check
+
+on:
+  workflow_call:
+    inputs:
+      vulnerable-packages:
+        description: "Vulnerable packages and images check: off, warn or block"
+        type: string
+        default: block
+      image:
+        description: "A public image to check (one the service doesn't build), e.g. nginx:1.30-alpine"
+        type: string
+        default: ""
+      image-artifact:
+        description: "The name of an artifact of this run holding image.tar (docker save of the built image)"
+        type: string
+        default: ""
+      platform:
+        description: "The chip type to check for a named image, e.g. linux/arm64"
+        type: string
+        default: ""
+    outputs:
+      vulnerable-image:
+        description: "passed, found, didnt-run or off"
+        value: ${{ jobs.vulnerable-image.outputs.status }}
+
+permissions:
+  contents: read
+
+jobs:
+  vulnerable-image:
+    name: Vulnerable image
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.scan.outputs.status }}
+    steps:
+      - name: Get the built image
+        id: download
+        if: inputs.vulnerable-packages != 'off' && inputs.image-artifact != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.image-artifact }}
+          path: image-download
+
+      # Trivy (free, Apache-2.0), an exact version with its checksum checked.
+      - name: Install trivy
+        id: install
+        if: inputs.vulnerable-packages != 'off'
+        continue-on-error: true
+        run: |
+          curl -sSLO https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy_0.77.0_Linux-64bit.tar.gz" | sha256sum -c -
+          tar xzf trivy_0.77.0_Linux-64bit.tar.gz trivy
+          sudo mv trivy /usr/local/bin/
+          rm trivy_0.77.0_Linux-64bit.tar.gz
+
+      - name: Look for vulnerable packages in the image
+        id: scan
+        env:
+          MODE: ${{ inputs.vulnerable-packages }}
+          INSTALLED: ${{ steps.install.outcome }}
+          GOT: ${{ steps.download.outcome }}
+          IMAGE: ${{ inputs.image }}
+          ARTIFACT: ${{ inputs.image-artifact }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          case "$MODE" in off|warn|block) ;; *)
+            echo "::error::The vulnerable-packages setting is \"$MODE\"; it must be off, warn or block."
+            exit 1 ;;
+          esac
+          if { [ -n "$IMAGE" ] && [ -n "$ARTIFACT" ]; } || { [ -z "$IMAGE" ] && [ -z "$ARTIFACT" ]; }; then
+            echo "::error::Give the image check exactly one image: image (a named image) or image-artifact (a built one)."
+            exit 1
+          fi
+          mkdir -p security-results
+          RESULTS=security-results/vulnerable-image.json
+          REPORT="${RUNNER_TEMP:-$PWD}/trivy-image.json"
+          rm -f "$REPORT"
+          WHAT="${IMAGE:-the image built from this code}"
+
+          finish() { # status
+            python3 - "$MODE" "$1" "$REPORT" "$RESULTS" <<'PY'
+          import json, sys
+          mode, status, report, results = sys.argv[1:]
+          findings = []
+          if status == "found":
+              for res in json.load(open(report)).get("Results") or []:
+                  for v in res.get("Vulnerabilities") or []:
+                      fixed = v.get("FixedVersion") or None
+                      findings.append({
+                          "id": v["VulnerabilityID"], "package": v["PkgName"],
+                          "installed": v.get("InstalledVersion", ""), "fixed": fixed,
+                          "severity": v["Severity"], "target": res.get("Target", ""),
+                          "title": v.get("Title") or v["VulnerabilityID"],
+                          # Serious (HIGH or CRITICAL) with a fix: the team can act on it now.
+                          "blocks": mode == "block" and fixed is not None
+                                    and v["Severity"] in ("HIGH", "CRITICAL"),
+                      })
+          blocked = status == "didnt-run" and mode == "block" or any(f["blocks"] for f in findings)
+          json.dump({"check": "vulnerable-image", "mode": mode, "status": status,
+                     "blocked": blocked, "findings": findings}, open(results, "w"), indent=2)
+          PY
+            echo "status=$1" >> "$GITHUB_OUTPUT"
+          }
+          summary() { printf '### Vulnerable image (%s, %s): %s\n\n' "$MODE" "$WHAT" "$1" >> "$GITHUB_STEP_SUMMARY"; }
+
+          if [ "$MODE" = off ]; then
+            finish off; summary "off, not checked"
+            echo "Vulnerable image check is off."
+            exit 0
+          fi
+
+          RC=0
+          if [ "$INSTALLED" != success ]; then
+            RC=127
+          elif [ -n "$ARTIFACT" ] && { [ "$GOT" != success ] || [ ! -f image-download/image.tar ]; }; then
+            RC=126
+          else
+            if [ -n "$ARTIFACT" ]; then
+              SOURCE="--input image-download/image.tar"
+            else
+              SOURCE="${PLATFORM:+--platform $PLATFORM} $IMAGE"
+            fi
+            # No --exit-code: a non-zero exit always means trivy broke or couldn't get its database.
+            # shellcheck disable=SC2086
+            trivy image --quiet --disable-telemetry --skip-version-check --scanners vuln \
+              --severity MEDIUM,HIGH,CRITICAL --format json --output "$REPORT" $SOURCE || RC=$?
+          fi
+          if [ "$RC" = 0 ]; then
+            python3 - "$REPORT" <<'PY' || RC=1
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          assert isinstance(data, dict)
+          for res in data.get("Results") or []:
+              for v in res.get("Vulnerabilities") or []:
+                  _ = (v["VulnerabilityID"], v["PkgName"], v["Severity"])
+          PY
+          fi
+
+          if [ "$RC" != 0 ]; then
+            if [ "$MODE" = block ]; then
+              finish didnt-run; summary "**blocked**: the check couldn't run"
+              echo "::error::The vulnerable image check couldn't run, so this release is stopped (it's set to block). Re-run the pipeline once the scanner is back."
+              exit 1
+            fi
+            finish didnt-run; summary "didn't run (warn: release went on)"
+            echo "::warning::The vulnerable image check couldn't run. The release goes on because it's set to warn."
+            exit 0
+          fi
+
+          if ! python3 -c 'import json,sys; sys.exit(0 if any(r.get("Vulnerabilities") for r in json.load(open(sys.argv[1])).get("Results") or []) else 1)' "$REPORT"; then
+            finish passed; summary "passed, nothing found"
+            echo "No known vulnerable packages found in $WHAT."
+            exit 0
+          fi
+
+          finish found
+          BLOCKED=$(python3 -c 'import json,sys; print("blocked" if json.load(open(sys.argv[1]))["blocked"] else "")' "$RESULTS")
+          if [ "$BLOCKED" = blocked ]; then
+            summary "**blocked**: serious vulnerabilities that have a fix"
+          elif [ "$MODE" = block ]; then
+            summary "found, none serious with a fix yet (release went on)"
+          else
+            summary "found (warn: release went on)"
+          fi
+          # One line per find in the log, and a table in the run's summary, blocking ones first.
+          python3 - "$RESULTS" <<'PY'
+          import json, os, sys
+          r = json.load(open(sys.argv[1]))
+          fs = sorted(r["findings"], key=lambda f: (not f["blocks"], f["severity"] != "CRITICAL", f["package"]))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("| Stops the release? | Severity | Package | Installed | Fixed in | Vulnerability |\n|---|---|---|---|---|---|\n")
+              for f in fs:
+                  level = "error" if f["blocks"] else "warning"
+                  fix = f["fixed"] or "no fix yet"
+                  print(f"::{level}::Vulnerable package ({f['severity']} {f['id']}): {f['package']} {f['installed']} in {f['target']}, fixed in {fix}")
+                  s.write(f"| {'**yes**' if f['blocks'] else 'no'} | {f['severity']} | {f['package']} | {f['installed']} | {fix} | {f['id']} |\n")
+              s.write("\n")
+          PY
+          if [ "$BLOCKED" = blocked ]; then
+            echo "::error::Serious vulnerabilities with a fix were found in $WHAT, so this release is stopped before dev. Update the packages (for an Alpine image, add 'RUN apk upgrade --no-cache' to its Dockerfile) or move to a newer image."
+            exit 1
+          fi
+          echo "::warning::Vulnerabilities found in $WHAT. The release goes on: $([ "$MODE" = block ] && echo "none is serious with a fix yet" || echo "this check is set to warn")."
+
+      - name: Keep the results for Backstage
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-results-vulnerable-image
+          path: security-results/
+          if-no-files-found: ignore
