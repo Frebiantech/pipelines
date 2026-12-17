@@ -74,6 +74,7 @@ jobs:
         id: scan
         env:
           MODE: ${{ inputs.leaked-secrets }}
+          ON_PR: ${{ github.event_name == 'pull_request' }}
           INSTALLED: ${{ steps.install.outcome }}
           # On a pull request, only its own changes: a find points at what it adds. On main (the
           # release), the whole history: the backstop.
@@ -83,6 +84,12 @@ jobs:
             echo "::error::The leaked-secrets setting is \"$MODE\"; it must be off, warn or block."
             exit 1 ;;
           esac
+          # On a pull request there's no release: say what happens to the pull request's check.
+          if [ "${ON_PR:-false}" = true ]; then
+            STOP="this pull request's check fails (fix it before merging)"; ON="The pull request's check passes"; WENT_ON="pull request check passed"
+          else
+            STOP="this release is stopped before dev"; ON="The release goes on"; WENT_ON="release went on"
+          fi
           mkdir -p security-results
           RESULTS=security-results/leaked-secrets.json
           REPORT="$RUNNER_TEMP/gitleaks.json"
@@ -129,11 +136,11 @@ jobs:
           if [ "$RC" != 2 ]; then
             if [ "$MODE" = block ]; then
               finish didnt-run true; summary "**blocked**: the check couldn't run"
-              echo "::error::The leaked-secrets check couldn't run, so this release is stopped (it's set to block). Re-run the pipeline once the scanner is back."
+              echo "::error::The leaked-secrets check couldn't run, so $STOP (it's set to block). Re-run the pipeline once the scanner is back."
               exit 1
             fi
-            finish didnt-run false; summary "didn't run (warn: release went on)"
-            echo "::warning::The leaked-secrets check couldn't run. The release goes on because it's set to warn."
+            finish didnt-run false; summary "didn't run (warn: $WENT_ON)"
+            echo "::warning::The leaked-secrets check couldn't run. $ON because it's set to warn."
             exit 0
           fi
 
@@ -145,7 +152,7 @@ jobs:
           if [ "$MODE" = block ]; then
             summary "**blocked**: possible leaked secret found"
           else
-            summary "found (warn: release went on)"
+            summary "found (warn: $WENT_ON)"
           fi
           # One line per find in the log (and on the file in GitHub), and a table in the run's summary.
           python3 - "$RESULTS" "$LEVEL" <<'PY'
@@ -159,10 +166,10 @@ jobs:
               s.write("\n")
           PY
           if [ "$MODE" = block ]; then
-            echo "::error::Possible leaked secret found, so this release is stopped before dev. Remove it, and change the secret (it's in the history now). If it's a false alarm, add its fingerprint to .gitleaksignore."
+            echo "::error::Possible leaked secret found, so $STOP. Remove it, and change the secret (it's in the history now). If it's a false alarm, add its fingerprint to .gitleaksignore."
             exit 1
           fi
-          echo "::warning::Possible leaked secret found. The release goes on because this check is set to warn."
+          echo "::warning::Possible leaked secret found. $ON because this check is set to warn."
 
       - name: Keep the results for Backstage
         if: always()
@@ -199,6 +206,7 @@ jobs:
         id: scan
         env:
           MODE: ${{ inputs.setup-files }}
+          ON_PR: ${{ github.event_name == 'pull_request' }}
           INSTALLED: ${{ steps.install.outcome }}
           # On a pull request, only the files it changed. On main (the release), all files.
           CHANGES: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
@@ -207,6 +215,12 @@ jobs:
             echo "::error::The setup-files setting is \"$MODE\"; it must be off, warn or block."
             exit 1 ;;
           esac
+          # On a pull request there's no release: say what happens to the pull request's check.
+          if [ "${ON_PR:-false}" = true ]; then
+            STOP="this pull request's check fails (fix it before merging)"; ON="The pull request's check passes"; WENT_ON="pull request check passed"
+          else
+            STOP="this release is stopped before dev"; ON="The release goes on"; WENT_ON="release went on"
+          fi
           mkdir -p security-results
           RESULTS=security-results/setup-files.json
           REPORT="$RUNNER_TEMP/trivy.json"
@@ -319,11 +333,11 @@ jobs:
           if [ "$RC" != 2 ]; then
             if [ "$MODE" = block ]; then
               finish didnt-run true; summary "**blocked**: the check couldn't run"
-              echo "::error::The setup-files check couldn't run, so this release is stopped (it's set to block). Re-run the pipeline once the scanner is back."
+              echo "::error::The setup-files check couldn't run, so $STOP (it's set to block). Re-run the pipeline once the scanner is back."
               exit 1
             fi
-            finish didnt-run false; summary "didn't run (warn: release went on)"
-            echo "::warning::The setup-files check couldn't run. The release goes on because it's set to warn."
+            finish didnt-run false; summary "didn't run (warn: $WENT_ON)"
+            echo "::warning::The setup-files check couldn't run. $ON because it's set to warn."
             exit 0
           fi
 
@@ -335,7 +349,7 @@ jobs:
           if [ "$MODE" = block ]; then
             summary "**blocked**: risky setup file found"
           else
-            summary "found (warn: release went on)"
+            summary "found (warn: $WENT_ON)"
           fi
           # One line per find in the log (and on the file in GitHub), and a table in the run's summary.
           python3 - "$RESULTS" "$LEVEL" <<'PY'
@@ -349,10 +363,10 @@ jobs:
               s.write("\n")
           PY
           if [ "$MODE" = block ]; then
-            echo "::error::Risky setup file found, so this release is stopped before dev. Fix the setting, or if it's a false alarm, add the rule ID to .trivyignore."
+            echo "::error::Risky setup file found, so $STOP. Fix the setting, or if it's a false alarm, add the rule ID to .trivyignore."
             exit 1
           fi
-          echo "::warning::Risky setup file found. The release goes on because this check is set to warn."
+          echo "::warning::Risky setup file found. $ON because this check is set to warn."
 
       - name: Keep the results for Backstage
         if: always()
@@ -389,6 +403,7 @@ jobs:
         id: scan
         env:
           MODE: ${{ inputs.vulnerable-packages }}
+          ON_PR: ${{ github.event_name == 'pull_request' }}
           INSTALLED: ${{ steps.install.outcome }}
           # On a pull request, only changed dependency lists. On main (the release), all files.
           CHANGES: ${{ github.event_name == 'pull_request' && format('{0}..{1}', github.event.pull_request.base.sha, github.event.pull_request.head.sha) || '' }}
@@ -397,6 +412,12 @@ jobs:
             echo "::error::The vulnerable-packages setting is \"$MODE\"; it must be off, warn or block."
             exit 1 ;;
           esac
+          # On a pull request there's no release: say what happens to the pull request's check.
+          if [ "${ON_PR:-false}" = true ]; then
+            STOP="this pull request's check fails (fix it before merging)"; ON="The pull request's check passes"; WENT_ON="pull request check passed"
+          else
+            STOP="this release is stopped before dev"; ON="The release goes on"; WENT_ON="release went on"
+          fi
           mkdir -p security-results
           RESULTS=security-results/vulnerable-packages.json
           REPORT="$RUNNER_TEMP/trivy-packages.json"
@@ -546,11 +567,11 @@ jobs:
           if [ "$RC" != 2 ]; then
             if [ "$MODE" = block ]; then
               finish didnt-run true; summary "**blocked**: the check couldn't run"
-              echo "::error::The vulnerable-packages check couldn't run, so this release is stopped (it's set to block). Re-run the pipeline once the scanner and vulnerability database are back."
+              echo "::error::The vulnerable-packages check couldn't run, so $STOP (it's set to block). Re-run the pipeline once the scanner and vulnerability database are back."
               exit 1
             fi
-            finish didnt-run false; summary "didn't run (warn: release went on)"
-            echo "::warning::The vulnerable-packages check couldn't run. The release goes on because it's set to warn."
+            finish didnt-run false; summary "didn't run (warn: $WENT_ON)"
+            echo "::warning::The vulnerable-packages check couldn't run. $ON because it's set to warn."
             exit 0
           fi
 
@@ -605,7 +626,7 @@ jobs:
           elif mode == "block":
               heading = "found (no fixable serious vulnerabilities: release went on)"
           else:
-              heading = "found (warn: release went on)"
+              heading = "found (warn: $WENT_ON)"
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
               s.write(f"### Vulnerable packages ({mode}, {scope}): {heading}\n\n")
@@ -634,22 +655,22 @@ jobs:
           if [ "$BLOCKED" != 0 ] && [ "$BLOCKED" != 2 ]; then
             if [ "$MODE" = block ]; then
               finish didnt-run true; summary "**blocked**: the check couldn't run"
-              echo "::error::The vulnerable-packages check couldn't read the scanner's report, so this release is stopped (it's set to block). Re-run the pipeline; if it keeps happening, tell the platform team."
+              echo "::error::The vulnerable-packages check couldn't read the scanner's report, so $STOP (it's set to block). Re-run the pipeline; if it keeps happening, tell the platform team."
               exit 1
             fi
-            finish didnt-run false; summary "didn't run (warn: release went on)"
-            echo "::warning::The vulnerable-packages check couldn't read the scanner's report. The release goes on because it's set to warn."
+            finish didnt-run false; summary "didn't run (warn: $WENT_ON)"
+            echo "::warning::The vulnerable-packages check couldn't read the scanner's report. $ON because it's set to warn."
             exit 0
           fi
 
           if [ "$BLOCKED" = 2 ]; then
-            echo "::error::Serious vulnerable package with a fix found, so this release is stopped before dev. Update the package, or if it's a false alarm, add the vulnerability ID to .trivyignore."
+            echo "::error::Serious vulnerable package with a fix found, so $STOP. Update the package, or if it's a false alarm, add the vulnerability ID to .trivyignore."
             exit 1
           fi
           if [ "$MODE" = block ]; then
-            echo "::warning::Vulnerable packages found, but none are serious with a fix available. The release goes on with a warning."
+            echo "::warning::Vulnerable packages found, but none are serious with a fix available. $ON with a warning."
           else
-            echo "::warning::Vulnerable packages found. The release goes on because this check is set to warn."
+            echo "::warning::Vulnerable packages found. $ON because this check is set to warn."
           fi
 
       - name: Keep the results for Backstage

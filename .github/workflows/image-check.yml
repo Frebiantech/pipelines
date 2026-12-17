@@ -78,6 +78,7 @@ jobs:
         id: scan
         env:
           MODE: ${{ inputs.vulnerable-packages }}
+          ON_PR: ${{ github.event_name == 'pull_request' }}
           INSTALLED: ${{ steps.install.outcome }}
           GOT: ${{ steps.download.outcome }}
           IMAGE: ${{ inputs.image }}
@@ -88,6 +89,12 @@ jobs:
             echo "::error::The vulnerable-packages setting is \"$MODE\"; it must be off, warn or block."
             exit 1 ;;
           esac
+          # On a pull request there's no release: say what happens to the pull request's check.
+          if [ "${ON_PR:-false}" = true ]; then
+            STOP="this pull request's check fails (fix it before merging)"; ON="The pull request's check passes"; WENT_ON="pull request check passed"
+          else
+            STOP="this release is stopped before dev"; ON="The release goes on"; WENT_ON="release went on"
+          fi
           if { [ -n "$IMAGE" ] && [ -n "$ARTIFACT" ]; } || { [ -z "$IMAGE" ] && [ -z "$ARTIFACT" ]; }; then
             echo "::error::Give the image check exactly one image: image (a named image) or image-artifact (a built one)."
             exit 1
@@ -95,7 +102,8 @@ jobs:
           mkdir -p security-results
           RESULTS=security-results/vulnerable-image.json
           REPORT="${RUNNER_TEMP:-$PWD}/trivy-image.json"
-          rm -f "$REPORT"
+          ERRLOG="${RUNNER_TEMP:-$PWD}/trivy-image.err"
+          rm -f "$REPORT" "$ERRLOG"
           WHAT="${IMAGE:-the image built from this code}"
 
           finish() { # status
@@ -144,7 +152,8 @@ jobs:
             # No --exit-code: a non-zero exit always means trivy broke or couldn't get its database.
             # shellcheck disable=SC2086
             trivy image --quiet --disable-telemetry --skip-version-check --scanners vuln \
-              --severity MEDIUM,HIGH,CRITICAL --format json --output "$REPORT" $SOURCE || RC=$?
+              --severity MEDIUM,HIGH,CRITICAL --format json --output "$REPORT" $SOURCE 2> "$ERRLOG" || RC=$?
+            cat "$ERRLOG" >&2
           fi
           if [ "$RC" = 0 ]; then
             python3 - "$REPORT" <<'PY' || RC=1
@@ -158,13 +167,26 @@ jobs:
           fi
 
           if [ "$RC" != 0 ]; then
+            # Say why, so the fix is clear: the scanner, the image, or the vulnerability database.
+            if [ "$RC" = 127 ]; then
+              WHY="The scanner couldn't be installed. Re-run the pipeline; if it keeps happening, tell the platform team."
+            elif [ "$RC" = 126 ]; then
+              WHY="The image built earlier in this run couldn't be handed to the check. Re-run the pipeline."
+            elif [ -n "$IMAGE" ] && grep -qiE "unable to find the specified image|MANIFEST_UNKNOWN|NAME_UNKNOWN|manifest unknown|not found: manifest" "$ERRLOG" 2>/dev/null; then
+              WHY="The image $IMAGE couldn't be found. Check its name and tag in score.yaml."
+            elif grep -qiE "vulnerability DB|DB error|db download" "$ERRLOG" 2>/dev/null; then
+              WHY="The scanner couldn't download its vulnerability database. Re-run the pipeline in a few minutes."
+            else
+              LAST="$(tail -n 1 "$ERRLOG" 2>/dev/null | tr -d '\r' | cut -c1-200)"
+              WHY="The scanner stopped with an error${LAST:+: $LAST}. Re-run the pipeline; if it keeps happening, tell the platform team."
+            fi
             if [ "$MODE" = block ]; then
-              finish didnt-run; summary "**blocked**: the check couldn't run"
-              echo "::error::The vulnerable image check couldn't run, so this release is stopped (it's set to block). Re-run the pipeline once the scanner is back."
+              finish didnt-run; summary "**blocked**: the check couldn't run. $WHY"
+              echo "::error::The vulnerable image check couldn't run, so $STOP (it's set to block). $WHY"
               exit 1
             fi
-            finish didnt-run; summary "didn't run (warn: release went on)"
-            echo "::warning::The vulnerable image check couldn't run. The release goes on because it's set to warn."
+            finish didnt-run; summary "didn't run (warn: $WENT_ON). $WHY"
+            echo "::warning::The vulnerable image check couldn't run. $ON because it's set to warn. $WHY"
             exit 0
           fi
 
@@ -179,9 +201,9 @@ jobs:
           if [ "$BLOCKED" = blocked ]; then
             summary "**blocked**: serious vulnerabilities that have a fix"
           elif [ "$MODE" = block ]; then
-            summary "found, none serious with a fix yet (release went on)"
+            summary "found, none serious with a fix yet ($WENT_ON)"
           else
-            summary "found (warn: release went on)"
+            summary "found (warn: $WENT_ON)"
           fi
           # One line per find in the log, and a table in the run's summary, blocking ones first.
           python3 - "$RESULTS" <<'PY'
@@ -198,10 +220,10 @@ jobs:
               s.write("\n")
           PY
           if [ "$BLOCKED" = blocked ]; then
-            echo "::error::Serious vulnerabilities with a fix were found in $WHAT, so this release is stopped before dev. Update the packages (for an Alpine image, add 'RUN apk upgrade --no-cache' to its Dockerfile) or move to a newer image."
+            echo "::error::Serious vulnerabilities with a fix were found in $WHAT, so $STOP. Update the packages (for an Alpine image, add 'RUN apk upgrade --no-cache' to its Dockerfile) or move to a newer image."
             exit 1
           fi
-          echo "::warning::Vulnerabilities found in $WHAT. The release goes on: $([ "$MODE" = block ] && echo "none is serious with a fix yet" || echo "this check is set to warn")."
+          echo "::warning::Vulnerabilities found in $WHAT. $ON: $([ "$MODE" = block ] && echo "none is serious with a fix yet" || echo "this check is set to warn")."
 
       - name: Keep the results for Backstage
         if: always()
