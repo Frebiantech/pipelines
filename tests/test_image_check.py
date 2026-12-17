@@ -44,7 +44,7 @@ def scan_step(wf):
 
 
 def run(wf, tmp_path, mode="block", report=CLEAN, trivy_exit=0, raw=None, installed="success",
-        image="", artifact="image", got="success", platform="", tar=True):
+        image="", artifact="image", got="success", platform="", tar=True, stderr=""):
     fake = tmp_path / "bin" / "trivy"
     fake.parent.mkdir(exist_ok=True)
     payload = tmp_path / "payload"
@@ -54,6 +54,7 @@ printf '%s\\n' "$@" > "{tmp_path}/args"
 OUT=""
 while [ $# -gt 0 ]; do [ "$1" = --output ] && OUT="$2"; shift; done
 [ -n "$OUT" ] && cp "{payload}" "$OUT"
+[ -n {json.dumps(stderr)} ] && printf '%s\\n' {json.dumps(stderr)} >&2
 exit {trivy_exit}
 """)
     fake.chmod(0o755)

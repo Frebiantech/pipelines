@@ -50,7 +50,9 @@ It works from any repo that can see this public one, including projects outside 
 | Serious with no fix yet, or MEDIUM | goes on, with a warning | goes on, with a warning |
 | The check couldn't run (scanner, its database, or the image missing) | **stops** | goes on, with a warning |
 
-LOW finds aren't reported. The vulnerability database is downloaded fresh on every run from Trivy's public store (no account needed); if it can't be fetched, the check didn't run.
+LOW finds aren't reported.
+
+**What it says:** when the image check can't run, it says why: the scanner wouldn't install, the image named in score.yaml can't be found (check its name and tag), or the vulnerability database couldn't be downloaded. On a pull request, every check talks about the pull request's check, not a release. The vulnerability database is downloaded fresh on every run from Trivy's public store (no account needed); if it can't be fetched, the check didn't run.
 
 An image built from the service's own code is passed in as an artifact of the same run (`docker save` to `image.tar`), so this pipeline never signs in to an image store and gets no tokens. A named image the service doesn't build (say, `nginx:1.30-alpine`) is checked straight from its public store.
 
